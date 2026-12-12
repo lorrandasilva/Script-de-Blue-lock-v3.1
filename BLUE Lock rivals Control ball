@@ -1,0 +1,495 @@
+-- Blue Lock | Controle da Bola v3.1 (Delta mobile) [menu minimizavel]
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UIS = game:GetService("UserInputService")
+local lp = Players.LocalPlayer
+if getgenv().BLUnload then pcall(getgenv().BLUnload) end
+local conns, goalConns, gui = {}, {}, nil
+local state = { enabled = false, cam = true, needTap = true, esp = false }
+local cfg = { turn = 0.25, minSpeed = 45, maxSpeed = 90, maxTime = 6, kickRange = 14, kickImpulse = 30, kickMinSpeed = 25, resetJump = 60, liftSpeed = 35, safeDist = 6 }
+local ctl = { active = false, t0 = 0, slow = 0, camChanged = false, lift = false }
+local ball, prevVel, prevPos, espBox, bar
+local lastInput, lastResult, lastFind = 0, "aguardando", 0
+local sig, ballWeak = getgenv().BLSig, false
+if sig and sig.place ~= game.PlaceId then sig = nil end
+local startControl, endControl
+local function track(c) table.insert(conns, c) return c end
+local function hum() local c = lp.Character return c and c:FindFirstChildOfClass("Humanoid") end
+local function hrp() local c = lp.Character return c and c:FindFirstChild("HumanoidRootPart") end
+local function isTap(i) return i.UserInputType == Enum.UserInputType.Touch or i.UserInputType == Enum.UserInputType.MouseButton1 end
+local function isMove(i) return i.UserInputType == Enum.UserInputType.Touch or i.UserInputType == Enum.UserInputType.MouseMovement end
+local function corner(o, a, b) Instance.new("UICorner", o).CornerRadius = UDim.new(a, b) end
+track(UIS.InputBegan:Connect(function(i)
+if isTap(i) or i.UserInputType == Enum.UserInputType.Keyboard then lastInput = os.clock() end
+end))
+local function isCharPart(d)
+local p = d.Parent
+while p and p ~= workspace do
+if p:IsA("Model") and (p:FindFirstChildOfClass("Humanoid") or p:FindFirstChildOfClass("AnimationController")) then
+return true
+end
+p = p.Parent
+end
+return false
+end
+local BAD = { "hitbox", "trigger", "zone", "area", "detector", "sensor", "region" }
+local function badName(n)
+for _, w in ipairs(BAD) do
+if n:find(w) then return true end
+end
+return false
+end
+local function candidates(anyName)
+local root = hrp()
+local out = {}
+for _, d in ipairs(workspace:GetDescendants()) do
+if d:IsA("BasePart") and not d.Anchored and d.Transparency < 0.95 and not isCharPart(d) then
+local sz = d.Size.Magnitude
+if sz >= 1 and sz <= (anyName and 10 or 14) then
+local n = d.Name:lower()
+if not badName(n) then
+local dist = root and (d.Position - root.Position).Magnitude or 0
+local score = 0
+if n:find("ball") or n:find("bola") or n:find("soccer") or n:find("futebol") then score = score + 100 end
+if d:IsA("Part") and d.Shape == Enum.PartType.Ball then score = score + 50 end
+if d:IsA("MeshPart") then score = score + 10 end
+if (not anyName and score >= 50) or (anyName and dist <= 40) then
+table.insert(out, { part = d, score = score, dist = dist })
+end
+end
+end
+end
+end
+table.sort(out, function(x, y)
+if x.score ~= y.score then return x.score > y.score end
+return x.dist < y.dist
+end)
+return out
+end
+local function findBall(anyName)
+local c = candidates(anyName)
+return c[1] and c[1].part or nil
+end
+local function sameKind(p)
+return sig ~= nil and p.Name == sig.name and p.ClassName == sig.class and math.abs(p.Size.Magnitude - sig.size) <= sig.size * 0.3
+end
+local function pickByKind()
+if not sig then return nil end
+local root = hrp()
+local best, bd
+for _, d in ipairs(workspace:GetDescendants()) do
+if d:IsA("BasePart") and not d.Anchored and d.Transparency < 0.95 and sameKind(d) and not isCharPart(d) then
+local dist = root and (d.Position - root.Position).Magnitude or 0
+if not bd or dist < bd then best, bd = d, dist end
+end
+end
+return best
+end
+local function setBall(b, learn)
+ball, prevVel, prevPos, ballWeak = b, nil, nil, false
+if b and learn then
+sig = { name = b.Name, class = b.ClassName, size = b.Size.Magnitude, place = game.PlaceId }
+getgenv().BLSig = sig
+end
+end
+local function refreshBall()
+local b = pickByKind()
+if b then return setBall(b) end
+b = findBall(false)
+if b then return setBall(b, true) end
+if not sig then
+b = findBall(true)
+if b then
+setBall(b)
+ballWeak = true
+end
+end
+end
+local function clearGoals()
+for _, c in ipairs(goalConns) do pcall(function() c:Disconnect() end) end
+goalConns = {}
+end
+local function scanGoals()
+clearGoals()
+local n = 0
+for _, d in ipairs(workspace:GetDescendants()) do
+if d:IsA("BasePart") and not d.CanCollide then
+local nm = d.Name:lower()
+if nm:find("goal") or nm:find("^gol$") or nm:find("^gol[^a-z]") then
+table.insert(goalConns, d.Touched:Connect(function(hit)
+if ctl.active and ball and hit == ball then endControl("gol") end
+end))
+n = n + 1
+if n >= 30 then break end
+end
+end
+end
+return n
+end
+startControl = function(why)
+if ctl.active or not ball then return end
+ctl.active, ctl.t0, ctl.slow, ctl.lift = true, os.clock(), 0, false
+if state.cam then
+local cam = workspace.CurrentCamera
+if cam then
+cam.CameraSubject = ball
+ctl.camChanged = true
+end
+end
+if bar then bar.Visible = true end
+lastResult = "controle (" .. why .. ")"
+end
+endControl = function(why)
+if not ctl.active then return end
+ctl.active, ctl.lift = false, false
+if bar then bar.Visible = false end
+if ctl.camChanged then
+local cam, h = workspace.CurrentCamera, hum()
+if cam and h then cam.CameraSubject = h end
+if cam then cam.CameraType = Enum.CameraType.Custom end
+ctl.camChanged = false
+end
+lastResult = "fim: " .. why
+end
+track(RunService.Heartbeat:Connect(function(dt)
+if not state.enabled then return end
+if not ball or not ball.Parent then
+prevVel, prevPos = nil, nil
+return
+end
+local root = hrp()
+local vel, pos = ball.AssemblyLinearVelocity, ball.Position
+local ar = ball.AssemblyRootPart
+local glued = root ~= nil and ((ar ~= nil and ar == root.AssemblyRootPart) or (pos - root.Position).Magnitude < cfg.safeDist)
+if ctl.active then
+local hv = Vector3.new(vel.X, 0, vel.Z)
+if os.clock() - ctl.t0 > cfg.maxTime then
+endControl("tempo esgotado")
+elseif ball.Anchored then
+endControl("bola travada")
+elseif prevPos and (pos - prevPos).Magnitude > cfg.resetJump then
+endControl("gol / bola reiniciada")
+else
+if hv.Magnitude < 4 then ctl.slow = ctl.slow + dt else ctl.slow = 0 end
+if ctl.slow > 0.7 and not ctl.lift then
+endControl("bola parou")
+elseif not glued then
+local look = workspace.CurrentCamera.CFrame.LookVector
+local want = Vector3.new(look.X, 0, look.Z)
+if want.Magnitude > 0.05 then
+want = want.Unit
+local cur = want
+if hv.Magnitude > 0.5 then cur = hv.Unit end
+local nd = cur:Lerp(want, cfg.turn)
+if nd.Magnitude < 0.05 then nd = want else nd = nd.Unit end
+local spd = math.clamp(hv.Magnitude, cfg.minSpeed, cfg.maxSpeed)
+local vy = ctl.lift and cfg.liftSpeed or vel.Y
+ball.AssemblyLinearVelocity = nd * spd + Vector3.new(0, vy, 0)
+end
+end
+end
+elseif root and prevVel and not glued then
+local dv = (vel - prevVel).Magnitude
+local near = (pos - root.Position).Magnitude <= cfg.kickRange
+local tapped = (not state.needTap) or (os.clock() - lastInput < 0.6)
+if near and tapped and dv >= cfg.kickImpulse and vel.Magnitude >= cfg.kickMinSpeed then
+startControl("chute")
+end
+end
+prevVel, prevPos = ball.AssemblyLinearVelocity, ball.Position
+end))
+gui = Instance.new("ScreenGui")
+gui.Name = "BLBallControl"
+gui.ResetOnSpawn = false
+gui.IgnoreGuiInset = true
+gui.Parent = (gethui and gethui()) or game:GetService("CoreGui")
+bar = Instance.new("Frame")
+bar.AnchorPoint = Vector2.new(1, 0.5)
+bar.Position = UDim2.new(1, -14, 0.42, 0)
+bar.Size = UDim2.new(0, 120, 0, 84)
+bar.BackgroundTransparency = 1
+bar.Visible = false
+bar.Parent = gui
+local function barBtn(txt, y, col)
+local b = Instance.new("TextButton")
+b.Size = UDim2.new(1, 0, 0, 38)
+b.Position = UDim2.new(0, 0, 0, y)
+b.BackgroundColor3 = col
+b.BackgroundTransparency = 0.15
+b.BorderSizePixel = 0
+b.Text = txt
+b.TextColor3 = Color3.new(1, 1, 1)
+b.Font = Enum.Font.GothamBold
+b.TextSize = 14
+b.Parent = bar
+corner(b, 0, 8)
+return b
+end
+local liftB = barBtn("Subir (segure)", 0, Color3.fromRGB(46, 90, 150))
+local stopB = barBtn("Parar", 46, Color3.fromRGB(150, 50, 50))
+track(liftB.InputBegan:Connect(function(i) if isTap(i) then ctl.lift = true end end))
+track(liftB.InputEnded:Connect(function(i) if isTap(i) then ctl.lift = false end end))
+track(stopB.Activated:Connect(function() endControl("parado por você") end))
+local main = Instance.new("Frame")
+main.Size = UDim2.new(0, 215, 0, 330)
+main.Position = UDim2.new(0, 20, 0.5, -165)
+main.BackgroundColor3 = Color3.fromRGB(24, 24, 28)
+main.BorderSizePixel = 0
+main.Parent = gui
+corner(main, 0, 10)
+local title = Instance.new("TextLabel")
+title.Size = UDim2.new(1, 0, 0, 32)
+title.BackgroundColor3 = Color3.fromRGB(34, 34, 40)
+title.BorderSizePixel = 0
+title.Text = "Blue Lock | Bola v3.1"
+title.TextColor3 = Color3.new(1, 1, 1)
+title.Font = Enum.Font.GothamBold
+title.TextSize = 14
+title.Parent = main
+corner(title, 0, 10)
+local dragging, dragStart, startPos
+track(title.InputBegan:Connect(function(i)
+if isTap(i) then dragging, dragStart, startPos = true, i.Position, main.Position end
+end))
+track(UIS.InputChanged:Connect(function(i)
+if dragging and isMove(i) then
+local d = i.Position - dragStart
+main.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + d.X, startPos.Y.Scale, startPos.Y.Offset + d.Y)
+end
+end))
+track(UIS.InputEnded:Connect(function(i)
+if isTap(i) then dragging = false end
+end))
+local list = Instance.new("ScrollingFrame")
+list.Size = UDim2.new(1, -16, 1, -42)
+list.Position = UDim2.new(0, 8, 0, 38)
+list.BackgroundTransparency = 1
+list.BorderSizePixel = 0
+list.ScrollBarThickness = 3
+list.AutomaticCanvasSize = Enum.AutomaticSize.Y
+list.CanvasSize = UDim2.new()
+list.Parent = main
+Instance.new("UIListLayout", list).Padding = UDim.new(0, 6)
+local status = Instance.new("TextLabel")
+status.Size = UDim2.new(1, -6, 0, 74)
+status.BackgroundColor3 = Color3.fromRGB(18, 18, 22)
+status.BorderSizePixel = 0
+status.Text = "..."
+status.TextColor3 = Color3.new(1, 1, 1)
+status.Font = Enum.Font.Gotham
+status.TextSize = 12
+status.TextWrapped = true
+status.Parent = list
+corner(status, 0, 6)
+local function button(text, cb)
+local b = Instance.new("TextButton")
+b.Size = UDim2.new(1, -6, 0, 30)
+b.BackgroundColor3 = Color3.fromRGB(44, 44, 52)
+b.BorderSizePixel = 0
+b.Text = text
+b.TextColor3 = Color3.new(1, 1, 1)
+b.Font = Enum.Font.Gotham
+b.TextSize = 13
+b.Parent = list
+corner(b, 0, 6)
+track(b.Activated:Connect(function() cb(b) end))
+return b
+end
+local function toggle(label, key, onChange)
+local b
+local function paint()
+b.Text = label .. ": " .. (state[key] and "ON" or "OFF")
+b.BackgroundColor3 = state[key] and Color3.fromRGB(46, 120, 80) or Color3.fromRGB(44, 44, 52)
+end
+b = button(label, function()
+state[key] = not state[key]
+paint()
+if onChange then onChange(state[key]) end
+end)
+paint()
+end
+local function stepper(label, key, minV, maxV, step, fmt)
+local row = Instance.new("Frame")
+row.Size = UDim2.new(1, -6, 0, 30)
+row.BackgroundTransparency = 1
+row.Parent = list
+local function mk(txt, x)
+local b = Instance.new("TextButton")
+b.Size = UDim2.new(0, 34, 1, 0)
+b.Position = UDim2.new(x, 0, 0, 0)
+b.BackgroundColor3 = Color3.fromRGB(44, 44, 52)
+b.BorderSizePixel = 0
+b.Text = txt
+b.TextColor3 = Color3.new(1, 1, 1)
+b.Font = Enum.Font.GothamBold
+b.TextSize = 16
+b.Parent = row
+corner(b, 0, 6)
+return b
+end
+local minus, plus = mk("-", 0), mk("+", 1)
+plus.AnchorPoint = Vector2.new(1, 0)
+local lbl = Instance.new("TextLabel")
+lbl.Size = UDim2.new(1, -76, 1, 0)
+lbl.Position = UDim2.new(0, 38, 0, 0)
+lbl.BackgroundTransparency = 1
+lbl.TextColor3 = Color3.new(1, 1, 1)
+lbl.Font = Enum.Font.Gotham
+lbl.TextSize = 12
+lbl.Parent = row
+local function refresh() lbl.Text = label .. ": " .. string.format(fmt, cfg[key]) end
+local function bump(dir)
+local v = math.floor((cfg[key] + dir * step) / step + 0.5) * step
+cfg[key] = math.max(minV, math.min(maxV, v))
+refresh()
+end
+track(minus.Activated:Connect(function() bump(-1) end))
+track(plus.Activated:Connect(function() bump(1) end))
+refresh()
+end
+toggle("Modo Controle da Bola", "enabled", function(on)
+if on then
+refreshBall()
+lastResult = ball and ("ativo (gols: " .. scanGoals() .. ")") or "ativo, procurando bola"
+else
+endControl("modo desligado")
+setBall(nil)
+clearGoals()
+lastResult = "desligado"
+end
+end)
+toggle("Câmera segue a bola", "cam")
+toggle("Exigir toque no chute", "needTap")
+toggle("ESP da bola", "esp", function(on)
+if not on and espBox then
+pcall(function() espBox:Destroy() end)
+espBox = nil
+end
+end)
+button("Controlar agora", function()
+if not state.enabled then lastResult = "ligue o modo primeiro" return end
+if not ball then lastResult = "sem bola ainda" return end
+startControl("manual")
+end)
+button("Parar controle", function() endControl("parado por você") end)
+button("Detectar bola (reiniciar)", function()
+sig = nil
+getgenv().BLSig = nil
+refreshBall()
+lastResult = ball and ("bola achada, gols: " .. scanGoals()) or "nenhuma bola achada"
+end)
+button("Bola mais próxima (manual)", function()
+setBall(findBall(true), true)
+lastResult = ball and "bola aprendida (vai achar sozinho)" or "nada solto perto de você"
+end)
+stepper("Curva", "turn", 0.05, 0.60, 0.05, "%.2f")
+stepper("Força mín.", "minSpeed", 20, 120, 5, "%d")
+stepper("Duração (s)", "maxTime", 2, 12, 1, "%d")
+stepper("Alcance chute", "kickRange", 8, 30, 2, "%d")
+stepper("Subida", "liftSpeed", 10, 80, 5, "%d")
+task.spawn(function()
+while gui and gui.Parent do
+if state.enabled and not ctl.active then
+local now = os.clock()
+local lost = not ball or not ball.Parent
+if now - lastFind > (lost and 1.5 or (ballWeak and 3 or 6)) then
+lastFind = now
+if lost or ballWeak then
+refreshBall()
+else
+local b, root = pickByKind(), hrp()
+if b and b ~= ball and root then
+local dOld = (ball.Position - root.Position).Magnitude
+if dOld > 40 and (b.Position - root.Position).Magnitude + 15 < dOld then setBall(b) end
+end
+end
+end
+end
+if state.esp and ball and ball.Parent then
+if not espBox or espBox.Adornee ~= ball then
+if espBox then pcall(function() espBox:Destroy() end) end
+espBox = Instance.new("BoxHandleAdornment")
+espBox.AlwaysOnTop = true
+espBox.ZIndex = 5
+espBox.Transparency = 0.4
+espBox.Color3 = Color3.fromRGB(255, 215, 0)
+espBox.Adornee = ball
+espBox.Parent = gui
+end
+espBox.Size = ball.Size + Vector3.new(0.6, 0.6, 0.6)
+elseif espBox then
+pcall(function() espBox:Destroy() end)
+espBox = nil
+end
+local owner = "?"
+if ball and isnetworkowner then
+local ok, res = pcall(isnetworkowner, ball)
+if ok then owner = res and "sim" or "não" end
+end
+local est = "modo desligado"
+if state.enabled then
+est = ctl.active and string.format("controlando %.1fs", os.clock() - ctl.t0) or "aguardando seu chute"
+end
+status.Text = "Bola: " .. (ball and (ball.Name .. " (" .. ball.ClassName .. ")") or "procurando...")
+.. "\nDono da física: " .. owner .. "\nEstado: " .. est .. "\nÚltimo: " .. lastResult
+task.wait(0.3)
+end
+end)
+local bubble = Instance.new("TextButton")
+bubble.Size = UDim2.new(0, 46, 0, 46)
+bubble.AnchorPoint = Vector2.new(1, 0)
+bubble.Position = UDim2.new(1, -12, 0, 56)
+bubble.BackgroundColor3 = Color3.fromRGB(46, 120, 80)
+bubble.BorderSizePixel = 0
+bubble.Text = "BL"
+bubble.TextColor3 = Color3.new(1, 1, 1)
+bubble.Font = Enum.Font.GothamBold
+bubble.TextSize = 13
+bubble.Visible = false
+bubble.Parent = gui
+corner(bubble, 1, 0)
+local function setMin(min)
+main.Visible = not min
+bubble.Visible = min
+end
+local bDrag, bMoved, bStart, bPos = false, false, nil, nil
+track(bubble.InputBegan:Connect(function(i)
+if isTap(i) then bDrag, bMoved, bStart, bPos = true, false, i.Position, bubble.Position end
+end))
+track(UIS.InputChanged:Connect(function(i)
+if bDrag and isMove(i) then
+local d = i.Position - bStart
+if d.Magnitude > 8 then bMoved = true end
+if bMoved then bubble.Position = UDim2.new(bPos.X.Scale, bPos.X.Offset + d.X, bPos.Y.Scale, bPos.Y.Offset + d.Y) end
+end
+end))
+track(UIS.InputEnded:Connect(function(i)
+if isTap(i) then bDrag = false end
+end))
+track(bubble.Activated:Connect(function()
+if not bMoved then setMin(false) end
+end))
+local minBtn = Instance.new("TextButton")
+minBtn.Size = UDim2.new(0, 28, 0, 24)
+minBtn.Position = UDim2.new(1, -32, 0, 4)
+minBtn.BackgroundColor3 = Color3.fromRGB(60, 60, 70)
+minBtn.BorderSizePixel = 0
+minBtn.Text = "-"
+minBtn.TextColor3 = Color3.new(1, 1, 1)
+minBtn.Font = Enum.Font.GothamBold
+minBtn.TextSize = 16
+minBtn.Parent = title
+corner(minBtn, 0, 6)
+track(minBtn.Activated:Connect(function() setMin(true) end))
+getgenv().BLUnload = function()
+if endControl then pcall(endControl, "descarregado") end
+clearGoals()
+if espBox then pcall(function() espBox:Destroy() end) espBox = nil end
+for _, c in ipairs(conns) do pcall(function() c:Disconnect() end) end
+if gui then gui:Destroy() end
+gui = nil
+local cam, h = workspace.CurrentCamera, hum()
+if cam and h then cam.CameraSubject = h end
+end
+button("Minimizar", function() setMin(true) end)
+button("Descarregar (apaga tudo)", function() getgenv().BLUnload() end)
